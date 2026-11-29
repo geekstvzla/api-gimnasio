@@ -31,6 +31,23 @@ const formatUserAvatarUrl = (rawAvatar) => {
     return `${baseApi}/${finalPath}`;
 };
 
+const checkUserProfileCompleteness = (u) => {
+    if (!u) return false;
+    const hasVal = (v) => v !== null && v !== undefined && String(v).trim() !== '' && String(v).trim() !== 'null' && String(v).trim() !== 'undefined';
+    const isExternalOrGoogle = (url) => !url || url.includes('googleusercontent.com') || url.includes('google.com') || url === 'default-avatar.webp';
+
+    const hasAvatar = hasVal(u.avatar) && !isExternalOrGoogle(u.avatar);
+    const hasFirstName = hasVal(u.first_name || u.firstName);
+    const hasLastName = hasVal(u.last_name || u.lastName);
+    const hasDoc = hasVal(u.document_id || u.document);
+    const hasPhone = hasVal(u.phone_number || u.phoneNumber);
+    const hasBirthday = hasVal(u.birthday);
+    const hasBlood = hasVal(u.blood_type_id || u.bloodTypeId);
+    const hasGender = hasVal(u.gender_id || u.genderId);
+
+    return hasAvatar && hasFirstName && hasLastName && hasDoc && hasPhone && hasBirthday && hasBlood && hasGender;
+};
+
 router.post('/activate-user-account', async function (req, res, next) {
 
     let code = req.query.code;
@@ -461,21 +478,72 @@ router.get('/get-user-data', async function (req, res, next) {
     axios.get(process.env.API_GEEKST + '/users/get-user-data', { params: params })
         .then(async function (rs) {
 
-            if (rs.data.response.statusCode === 1) {
+            let userData = rs.data?.response?.userData || {};
+            let localDoc = '';
+            let localPhone = '';
+            try {
+                const dbConn = require('../config/database.js').promise();
+                const [localRows] = await dbConn.query(
+                    'SELECT first_name, middle_name, last_name, second_last_name, nickname, document_type_id, document_id, birthday, gender_id, blood_type_id, country_phone_code, phone_number, country_emergency_phone_code, emergency_phone_number, medical_condition, avatar FROM users WHERE geek_user_id = ? OR user_id = ? LIMIT 1',
+                    [userId, userId]
+                );
+                if (localRows && localRows.length > 0) {
+                    const loc = localRows[0];
+                    localDoc = loc.document_id || '';
+                    localPhone = loc.phone_number || '';
+                    // Solo considerar avatar si fue subido y guardado en local (evitar fotos externas de Google)
+                    let rawAvatar = loc.avatar || '';
+                    if (rawAvatar && (rawAvatar.includes('googleusercontent.com') || rawAvatar.includes('google.com'))) {
+                        rawAvatar = '';
+                    }
+                    userData = {
+                        firstName: userData.firstName || loc.first_name || '',
+                        middleName: userData.middleName || loc.middle_name || '',
+                        lastName: userData.lastName || loc.last_name || '',
+                        secondLastName: userData.secondLastName || loc.second_last_name || '',
+                        nickname: userData.nickname || loc.nickname || '',
+                        documentTypeId: userData.documentTypeId || loc.document_type_id || 'V',
+                        document: userData.document || loc.document_id || '',
+                        birthday: userData.birthday || loc.birthday || '',
+                        genderId: userData.genderId || loc.gender_id || '',
+                        bloodTypeId: userData.bloodTypeId || loc.blood_type_id || '',
+                        countryPhoneCode: userData.countryPhoneCode || loc.country_phone_code || '+58',
+                        phoneNumber: userData.phoneNumber || loc.phone_number || '',
+                        countryEmergencyPhoneCode: userData.countryEmergencyPhoneCode || loc.country_emergency_phone_code || '+58',
+                        emergencyPhoneNumber: userData.emergencyPhoneNumber || loc.emergency_phone_number || '',
+                        medicalCondition: userData.medicalCondition || loc.medical_condition || '',
+                        avatar: rawAvatar,
+                        avatarUrl: rawAvatar ? `${formatUserAvatarUrl(rawAvatar)}?v=${Date.now()}` : ''
+                    };
+                } else if (userData.avatar && !userData.avatar.includes('googleusercontent.com')) {
+                    userData.avatarUrl = `${formatUserAvatarUrl(userData.avatar)}?v=${Date.now()}` || '';
+                } else {
+                    userData.avatar = '';
+                    userData.avatarUrl = '';
+                }
+            } catch (errLoc) {
+                console.warn('Error reading local user data in get-user-data:', errLoc);
+            }
 
+            const isProfileComplete = checkUserProfileCompleteness(userData);
+            const needsPersonalData = !isProfileComplete;
+
+            if (rs.data.response.statusCode === 1 || Object.keys(userData).length > 0) {
                 message = langData.getUserData.success;
-
+                status = 'success';
+                statusCode = 1;
             } else {
-
                 message = langData.getUserData.error;
-
-            };
+                status = 'error';
+                statusCode = 0;
+            }
 
             res.send({
                 message: message,
-                status: rs.data.response.status,
-                statusCode: rs.data.response.statusCode,
-                userData: rs.data.response.userData
+                status: status,
+                statusCode: statusCode,
+                userData: userData,
+                needsPersonalData: needsPersonalData
             });
 
         })
@@ -672,6 +740,7 @@ router.post('/google-sign-in', async function (req, res, next) {
 
         let secureId = null;
         let userData = null;
+        let isNewUser = false;
 
         if (userRows && userRows.length > 0) {
             const existingUser = userRows[0];
@@ -726,6 +795,7 @@ router.post('/google-sign-in', async function (req, res, next) {
 
         } else {
             // 2. Nuevo usuario -> auto-registro en geekst
+            isNewUser = true;
             let baseUsername = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase().substring(0, 18);
             if (!baseUsername || baseUsername.length < 3) baseUsername = 'user';
             let finalUsername = baseUsername;
@@ -775,22 +845,27 @@ router.post('/google-sign-in', async function (req, res, next) {
         }
 
         // 3. Sincronizar / registrar en gimnasio.users
+        let hasPersonalData = false;
         try {
             const [gymUserRows] = await dbConn.promise().query(
-                `SELECT user_id FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = ?) LIMIT 1`,
+                `SELECT user_id, document_id, phone_number, first_name, last_name, birthday, blood_type_id, gender_id, avatar FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = ?) LIMIT 1`,
                 [secureId, email]
             );
 
             let localUserId = null;
             if (gymUserRows && gymUserRows.length > 0) {
                 localUserId = gymUserRows[0].user_id;
+                hasPersonalData = checkUserProfileCompleteness(gymUserRows[0]);
                 await dbConn.promise().query(
                     `UPDATE users SET 
                         geek_user_id = ?, 
-                        login_date = NOW(),
-                        avatar = COALESCE(NULLIF(avatar, ''), ?) 
+                        email = COALESCE(NULLIF(email, ''), ?),
+                        first_name = COALESCE(NULLIF(first_name, ''), ?),
+                        last_name = COALESCE(NULLIF(last_name, ''), ?),
+                        username = COALESCE(NULLIF(username, ''), ?),
+                        login_date = NOW()
                      WHERE user_id = ?`,
-                    [secureId, googlePicture || 'default-avatar.webp', localUserId]
+                    [secureId, email, firstName, lastName, userData.username, localUserId]
                 );
             } else {
                 const [insertGymUserRes] = await dbConn.promise().query(
@@ -803,32 +878,40 @@ router.post('/google-sign-in', async function (req, res, next) {
                         avatar,
                         status_id,
                         login_date
-                     ) VALUES (?, ?, ?, ?, ?, ?, 1, NOW())`,
+                     ) VALUES (?, ?, ?, ?, ?, NULL, 1, NOW())`,
                     [
                         secureId,
                         firstName,
                         lastName,
                         email,
-                        userData.username,
-                        googlePicture || 'default-avatar.webp'
+                        userData.username
                     ]
                 );
                 localUserId = insertGymUserRes.insertId;
+                hasPersonalData = false;
+            }
 
-                let targetGymId = 1;
-                if (gymSlug) {
-                    const [targetGym] = await dbConn.promise().query(
-                        `SELECT gym_id FROM gyms WHERE slug = ? LIMIT 1`,
-                        [gymSlug]
-                    );
-                    if (targetGym && targetGym.length > 0) {
-                        targetGymId = targetGym[0].gym_id;
-                    }
+            // Solo asociar a un gimnasio si viene explícitamente desde un enlace compartido de registro
+            const isSharedRegistration = req.body?.isSharedRegistration === true || req.query?.isSharedRegistration === 'true';
+            let targetGymId = null;
+            if (gymSlug && isSharedRegistration) {
+                const [targetGym] = await dbConn.promise().query(
+                    `SELECT gym_id FROM gyms WHERE slug = ? LIMIT 1`,
+                    [gymSlug]
+                );
+                if (targetGym && targetGym.length > 0) {
+                    targetGymId = targetGym[0].gym_id;
                 }
+            }
 
-                if (localUserId && targetGymId) {
+            if (localUserId && targetGymId && isSharedRegistration) {
+                const [existingRole] = await dbConn.promise().query(
+                    `SELECT gym_user_role_id FROM gym_user_roles WHERE gym_id = ? AND user_id = ? LIMIT 1`,
+                    [targetGymId, localUserId]
+                );
+                if (!existingRole || existingRole.length === 0) {
                     await dbConn.promise().query(
-                        `INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, 2, 1)`,
+                        `INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, 3, 1)`,
                         [targetGymId, localUserId]
                     );
                 }
@@ -837,6 +920,11 @@ router.post('/google-sign-in', async function (req, res, next) {
             console.error('Error sincronizando usuario de Google en gimnasio.users:', gymSyncErr);
         }
 
+        userData.isNewUser = isNewUser;
+        userData.needsPersonalData = !hasPersonalData;
+        if (userData.needsPersonalData || isNewUser) {
+            userData.avatar = '';
+        }
         userData.gyms = await getUserGyms(dbConn, userData.id, userData.email, langId);
 
         return res.send({
@@ -889,6 +977,36 @@ router.post('/sign-in', async function (req, res, next) {
                 };
 
                 const dbConn = require('../config/database.js');
+                let hasPersonalData = false;
+                try {
+                    const [localRows] = await dbConn.promise().query(
+                        'SELECT user_id, document_id, phone_number, first_name, last_name, birthday, blood_type_id, gender_id, avatar FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = ?) LIMIT 1',
+                        [userData.id, userData.email]
+                    );
+                    if (localRows && localRows.length > 0) {
+                        const localUserId = localRows[0].user_id;
+                        hasPersonalData = checkUserProfileCompleteness(localRows[0]);
+                        await dbConn.promise().query(
+                            `UPDATE users SET
+                                email = COALESCE(NULLIF(email, ''), ?),
+                                username = COALESCE(NULLIF(username, ''), ?),
+                                first_name = COALESCE(NULLIF(first_name, ''), ?),
+                                last_name = COALESCE(NULLIF(last_name, ''), ?),
+                                login_date = NOW()
+                             WHERE user_id = ?`,
+                            [
+                                userData.email,
+                                userData.username,
+                                userData.name ? userData.name.split(' ')[0] : null,
+                                userData.name && userData.name.includes(' ') ? userData.name.split(' ').slice(1).join(' ') : null,
+                                localUserId
+                            ]
+                        );
+                    }
+                } catch (e) {
+                    console.warn('Error checking local profile completeness in sign-in:', e);
+                }
+                userData.needsPersonalData = !hasPersonalData;
                 userData.gyms = await getUserGyms(dbConn, userData.id, userData.email, langId);
 
                 res.send({
@@ -955,9 +1073,10 @@ router.post('/sign-up', async function (req, res, next) {
     let email = req.query.email;
     let langId = req.query.langId;
     let username = req.query.username;
-    let registration = String(req.query.registration || 'client').trim().toLowerCase();
-    let gymSlug = String(req.query.gymSlug || 'delvallefitness').trim();
-    let roleId = (registration === 'coach') ? 2 : 3;
+    let registration = req.query.registration ? String(req.query.registration).trim().toLowerCase() : '';
+    let gymSlug = req.query.gymSlug ? String(req.query.gymSlug).trim() : '';
+    const isFromSharedRegistration = req.query.fromSharedRegistration === 'true' || registration === 'client' || registration === 'coach';
+    let roleId = (registration === 'coach') ? 2 : (registration === 'client' ? 3 : null);
     let params = { email: email, langId: langId, username: username };
     const langData = langs(langId);
     var message = "";
@@ -1019,7 +1138,7 @@ router.post('/sign-up', async function (req, res, next) {
                         gymUserId = insertGymRes.insertId;
                     }
 
-                    if (gymUserId) {
+                    if (gymUserId && isFromSharedRegistration && gymSlug && roleId) {
                         await dbConn.promise().query(
                             'INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, ?, 3)',
                             [gymId, gymUserId, roleId]
@@ -1125,8 +1244,35 @@ router.post('/update-user-data', async function (req, res, next) {
             } else if (rs.data.response.statusCode === 1) {
 
                 // Actualizar inmediatamente en gimnasio.users localmente
+                let uploadedAvatarPath = null;
                 try {
                     const dbConn = require('../config/database.js').promise();
+
+                    // Si se envió un avatar o foto
+                    if (req.files && (req.files.avatar || req.files.photo || req.files.image)) {
+                        try {
+                            const avatarFile = req.files.avatar || req.files.photo || req.files.image;
+                            const fd = new FormData();
+                            const blob = new Blob([avatarFile.data], { type: avatarFile.mimetype || 'application/octet-stream' });
+                            fd.append('avatar', blob, avatarFile.name || 'avatar.webp');
+                            fd.append('userId', userId);
+
+                            const uploadUrl = `${process.env.API_GEEKST || 'http://localhost:3001'}/users/upload-avatar`;
+                            const uploadRs = await axios.post(uploadUrl, fd, {
+                                headers: {
+                                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                                    'Accept': 'application/json, text/plain, */*'
+                                }
+                            });
+
+                            if (uploadRs.data && uploadRs.data.avatar) {
+                                uploadedAvatarPath = uploadRs.data.avatar;
+                            }
+                        } catch (avatarErr) {
+                            console.error('Error enviando avatar a api-users desde update-user-data:', avatarErr.response?.data || avatarErr.message);
+                        }
+                    }
+
                     await dbConn.query(
                         `UPDATE users SET
                             first_name = COALESCE(?, first_name),
@@ -1144,6 +1290,7 @@ router.post('/update-user-data', async function (req, res, next) {
                             country_emergency_phone_code = COALESCE(?, country_emergency_phone_code),
                             emergency_phone_number = COALESCE(?, emergency_phone_number),
                             medical_condition = COALESCE(?, medical_condition)
+                            ${uploadedAvatarPath ? ', avatar = ?' : ''}
                          WHERE geek_user_id = ? OR user_id = ?`,
                         [
                             payload.firstName, payload.middleName || null,
@@ -1154,6 +1301,7 @@ router.post('/update-user-data', async function (req, res, next) {
                             payload.bloodTypeId || null, payload.countryPhoneCode,
                             payload.phoneNumber, payload.countryEmergencyPhoneCode,
                             payload.emergencyPhoneNumber, payload.medicalCondition || null,
+                            ...(uploadedAvatarPath ? [uploadedAvatarPath] : []),
                             userId, userId
                         ]
                     );
@@ -1190,16 +1338,60 @@ router.post('/update-user-data', async function (req, res, next) {
 
             };
 
+            const baseAvatarUrl = formatUserAvatarUrl(uploadedAvatarPath);
+            const freshAvatarUrl = baseAvatarUrl ? `${baseAvatarUrl}?v=${Date.now()}` : '';
             res.send({
                 message: message,
                 status: status,
-                statusCode: statusCode
+                statusCode: statusCode,
+                avatar: uploadedAvatarPath,
+                avatarUrl: freshAvatarUrl
             });
 
         })
-        .catch(function (error) {
+        .catch(async function (error) {
 
-            console.log(error);
+            console.log("Error en update-user-data remoto, ejecutando fallback local:", error.message);
+            try {
+                const dbConn = require('../config/database.js').promise();
+                await dbConn.query(
+                    `UPDATE users SET
+                        first_name = COALESCE(?, first_name),
+                        middle_name = ?,
+                        last_name = COALESCE(?, last_name),
+                        second_last_name = ?,
+                        nickname = ?,
+                        document_type_id = COALESCE(?, document_type_id),
+                        document_id = COALESCE(?, document_id),
+                        birthday = COALESCE(?, birthday),
+                        gender_id = COALESCE(?, gender_id),
+                        blood_type_id = COALESCE(?, blood_type_id),
+                        country_phone_code = COALESCE(?, country_phone_code),
+                        phone_number = COALESCE(?, phone_number),
+                        country_emergency_phone_code = COALESCE(?, country_emergency_phone_code),
+                        emergency_phone_number = COALESCE(?, emergency_phone_number),
+                        medical_condition = COALESCE(?, medical_condition)
+                     WHERE geek_user_id = ? OR user_id = ?`,
+                    [
+                        payload.firstName, payload.middleName || null,
+                        payload.lastName, payload.secondLastName || null,
+                        payload.nickname !== undefined ? payload.nickname : null,
+                        payload.documentTypeId, payload.document,
+                        payload.birthday || null, payload.genderId || null,
+                        payload.bloodTypeId || null, payload.countryPhoneCode,
+                        payload.phoneNumber, payload.countryEmergencyPhoneCode,
+                        payload.emergencyPhoneNumber, payload.medicalCondition || null,
+                        userId, userId
+                    ]
+                );
+                return res.send({
+                    message: 'Datos personales guardados localmente.',
+                    status: 'success',
+                    statusCode: 1
+                });
+            } catch (fallbackErr) {
+                console.error('Fallback error en update-user-data:', fallbackErr);
+            }
             res.send(error);
 
         });
@@ -2298,9 +2490,11 @@ router.get('/list', async function (req, res, next) {
             if (rawAvatar === 'default-avatar.webp') {
                 rawAvatar = '';
             }
-            const avatarUrl = rawAvatar 
-                ? (rawAvatar.startsWith('http') ? rawAvatar : `${process.env.API_GEEKST || 'http://localhost:3001'}/images/users/${rawAvatar}`) 
-                : null;
+            let avatarUrl = null;
+            if (rawAvatar) {
+                const base = rawAvatar.startsWith('http') ? rawAvatar : `${process.env.API_GEEKST || 'http://localhost:3001'}/images/users/${rawAvatar}`;
+                avatarUrl = base.includes('?') ? base : `${base}?v=${Date.now()}`;
+            }
 
             const phoneCode = cleanStr(row.country_phone_code);
             const rawPhone = cleanStr(row.phone_number);
