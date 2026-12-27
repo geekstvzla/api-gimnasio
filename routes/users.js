@@ -48,6 +48,29 @@ const checkUserProfileCompleteness = (u) => {
     return hasAvatar && hasFirstName && hasLastName && hasDoc && hasPhone && hasBirthday && hasBlood && hasGender;
 };
 
+const buildUserIdWhereClause = (rawId) => {
+    const clean = String(rawId || '').trim();
+    if (/^\d+$/.test(clean)) {
+        return { clause: 'user_id = ?', params: [Number(clean)] };
+    }
+    return { clause: 'geek_user_id = ?', params: [clean] };
+};
+
+const resolveGymIdBySlug = async (dbConn, rawSlug) => {
+    const cleanSlug = rawSlug ? String(rawSlug).trim() : '';
+    if (!cleanSlug) return null;
+    try {
+        const [gymRows] = await dbConn.promise().query(
+            'SELECT gym_id FROM gyms WHERE slug = ? LIMIT 1',
+            [cleanSlug]
+        );
+        return (gymRows && gymRows.length > 0) ? gymRows[0].gym_id : null;
+    } catch (err) {
+        console.error('Error resolviendo gym_id por slug:', err);
+        return null;
+    }
+};
+
 router.post('/activate-user-account', async function (req, res, next) {
 
     let code = req.query.code;
@@ -72,15 +95,40 @@ router.post('/activate-user-account', async function (req, res, next) {
                 let signInParams = [rs.data.response.userId, langId];
                 let data = await usersModel.signIn(signInParams);
 
-                // If registered via invitation link (client or coach), keep status_id = 3 (Pendiente) in gimnasio.users
+                // Si se registró desde dominio/:slug o enlace de invitación (client/coach),
+                // mantener status_id = 3 (Pendiente) en gimnasio.users y asegurar su vínculo pendiente en gym_user_roles
                 const registrationType = String(req.query.registration || '').trim().toLowerCase();
-                if (registrationType === 'client' || registrationType === 'coach') {
+                const gymSlug = req.query.gymSlug ? String(req.query.gymSlug).trim() : '';
+                const dbConn = require('../config/database.js');
+                const targetGymId = await resolveGymIdBySlug(dbConn, gymSlug);
+
+                if (targetGymId || registrationType === 'client' || registrationType === 'coach') {
                     const roleId = registrationType === 'coach' ? 2 : 3;
-                    const dbConn = require('../config/database.js');
                     await dbConn.promise().query(
                         'UPDATE users SET status_id = 3, gym_role_id = COALESCE(gym_role_id, ?) WHERE geek_user_id = ?',
                         [roleId, rs.data.response.userId]
                     );
+
+                    if (targetGymId) {
+                        const [uRows] = await dbConn.promise().query(
+                            'SELECT user_id FROM users WHERE geek_user_id = ? LIMIT 1',
+                            [rs.data.response.userId]
+                        );
+                        if (uRows && uRows.length > 0) {
+                            const localUserId = uRows[0].user_id;
+                            const [existingRole] = await dbConn.promise().query(
+                                'SELECT gym_user_role_id FROM gym_user_roles WHERE gym_id = ? AND user_id = ? LIMIT 1',
+                                [targetGymId, localUserId]
+                            );
+                            if (!existingRole || existingRole.length === 0) {
+                                await dbConn.promise().query(
+                                    'INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, ?, 3)',
+                                    [targetGymId, localUserId, roleId]
+                                );
+                            }
+                        }
+                    }
+
                     userStatusId = 3;
                 }
 
@@ -470,7 +518,9 @@ router.get('/get-my-event-info-certificate', async function (req, res, next) {
 router.get('/get-user-data', async function (req, res, next) {
 
     let userId = req.query.userId;
-    let langId = req.query.langId;
+    let langId = req.query.langId || 'esp';
+    let gymSlug = req.query.gymSlug ? String(req.query.gymSlug).trim() : '';
+    const languageId = (langId === 'eng' || langId === 2 || langId === '2') ? 2 : 1;
     let params = { userId: userId, langId: langId };
     const langData = langs(langId);
     var message = "";
@@ -481,45 +531,169 @@ router.get('/get-user-data', async function (req, res, next) {
             let userData = rs.data?.response?.userData || {};
             let localDoc = '';
             let localPhone = '';
+            let userRoleIds = [];
+            let userRoles = [];
+            let isClientOnly = true;
+            let userStatusId = 1;
+            let userStatusKey = 'active';
+            let userStatusLabel = 'Activo';
+
             try {
-                const dbConn = require('../config/database.js').promise();
+                const dbConnRaw = require('../config/database.js');
+                const dbConn = dbConnRaw.promise();
+                const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
+
+                const idFilter = buildUserIdWhereClause(userId);
                 const [localRows] = await dbConn.query(
-                    'SELECT first_name, middle_name, last_name, second_last_name, nickname, document_type_id, document_id, birthday, gender_id, blood_type_id, country_phone_code, phone_number, country_emergency_phone_code, emergency_phone_number, medical_condition, avatar FROM users WHERE geek_user_id = ? OR user_id = ? LIMIT 1',
-                    [userId, userId]
+                    `SELECT user_id, geek_user_id, email, username, status_id, gym_role_id,
+                            DATE_FORMAT(joined_at, "%Y-%m-%d") AS joined_at,
+                            first_name, middle_name, last_name, second_last_name, nickname,
+                            document_type_id, document_id,
+                            DATE_FORMAT(birthday, "%Y-%m-%d") AS birthday,
+                            gender_id, blood_type_id, region_id, locality,
+                            country_phone_code, phone_number,
+                            country_emergency_phone_code, emergency_phone_number,
+                            medical_condition, avatar
+                     FROM users
+                     WHERE ${idFilter.clause}
+                     LIMIT 1`,
+                    idFilter.params
                 );
+
                 if (localRows && localRows.length > 0) {
                     const loc = localRows[0];
                     localDoc = loc.document_id || '';
                     localPhone = loc.phone_number || '';
+
+                    // Resolver roles del usuario para el gimnasio actual (o general)
+                    const targetGymId = await resolveGymIdBySlug(dbConnRaw, gymSlug);
+                    let gurRows = [];
+                    if (targetGymId) {
+                        const [byGym] = await dbConn.query(
+                            'SELECT DISTINCT role_id, status_id FROM gym_user_roles WHERE user_id = ? AND gym_id = ? ORDER BY role_id ASC',
+                            [loc.user_id, targetGymId]
+                        );
+                        gurRows = byGym || [];
+                    }
+                    if (!gurRows || gurRows.length === 0) {
+                        const [anyGym] = await dbConn.query(
+                            'SELECT DISTINCT role_id, status_id FROM gym_user_roles WHERE user_id = ? ORDER BY role_id ASC',
+                            [loc.user_id]
+                        );
+                        gurRows = anyGym || [];
+                    }
+
+                    if (gurRows && gurRows.length > 0) {
+                        userRoleIds = gurRows.map(r => Number(r.role_id)).filter(id => !isNaN(id) && id > 0);
+                    }
+                    if (userRoleIds.length === 0) {
+                        userRoleIds = [Number(loc.gym_role_id) || 3];
+                    }
+
+                    const [rolesLangRows] = await dbConn.query(
+                        'SELECT gym_role_id, description FROM gym_roles_lang WHERE language_id = ?',
+                        [languageId]
+                    ).catch(() => [[]]);
+                    const roleMap = {};
+                    for (const r of (rolesLangRows || [])) {
+                        roleMap[Number(r.gym_role_id)] = r.description;
+                    }
+
+                    userRoles = userRoleIds.map(rId => ({
+                        id: rId,
+                        name: roleMap[rId] || (rId === 1 ? 'Administrador' : (rId === 2 ? 'Entrenador' : 'Cliente')),
+                        key: rId === 1 ? 'admin' : (rId === 2 ? 'trainer' : 'client')
+                    }));
+
+                    isClientOnly = !userRoleIds.includes(1) && !userRoleIds.includes(2);
+
+                    userStatusId = Number(loc.status_id) || 1;
+                    userStatusKey = userStatusId === 1 ? 'active' : (userStatusId === 3 ? 'pending' : 'inactive');
+                    userStatusLabel = userStatusId === 1 ? 'Activo' : (userStatusId === 3 ? 'Pendiente' : 'Inactivo');
+
+                    // Etiquetas legibles de catálogos
+                    const docTypeIdVal = userData.documentTypeId || loc.document_type_id || '';
+                    const genderIdVal = userData.genderId || loc.gender_id || '';
+                    const bloodTypeIdVal = userData.bloodTypeId || loc.blood_type_id || '';
+
+                    let documentTypeLabel = '';
+                    let genderLabel = '';
+                    let bloodTypeLabel = '';
+
+                    if (docTypeIdVal) {
+                        const [dtRows] = await dbConn.query(
+                            `SELECT description FROM \`${geekSchema}\`.document_type_lang WHERE document_type_id = ? AND language_id = ? LIMIT 1`,
+                            [docTypeIdVal, languageId]
+                        ).catch(() => [[]]);
+                        if (dtRows && dtRows.length > 0) documentTypeLabel = dtRows[0].description;
+                    }
+                    if (genderIdVal) {
+                        const [gRows] = await dbConn.query(
+                            `SELECT description FROM \`${geekSchema}\`.gender_types_lang WHERE gender_type_id = ? AND language_id = ? LIMIT 1`,
+                            [genderIdVal, languageId]
+                        ).catch(() => [[]]);
+                        if (gRows && gRows.length > 0) genderLabel = gRows[0].description;
+                    }
+                    if (bloodTypeIdVal) {
+                        const [bRows] = await dbConn.query(
+                            `SELECT description FROM \`${geekSchema}\`.blood_type WHERE blood_type_id = ? LIMIT 1`,
+                            [bloodTypeIdVal]
+                        ).catch(() => [[]]);
+                        if (bRows && bRows.length > 0) bloodTypeLabel = bRows[0].description;
+                    }
+
                     // Solo considerar avatar si fue subido y guardado en local (evitar fotos externas de Google)
                     let rawAvatar = loc.avatar || '';
                     if (rawAvatar && (rawAvatar.includes('googleusercontent.com') || rawAvatar.includes('google.com'))) {
                         rawAvatar = '';
                     }
                     userData = {
+                        localUserId: loc.user_id,
+                        email: userData.email || loc.email || '',
+                        username: userData.username || loc.username || '',
+                        joinedAt: loc.joined_at || '',
                         firstName: userData.firstName || loc.first_name || '',
                         middleName: userData.middleName || loc.middle_name || '',
                         lastName: userData.lastName || loc.last_name || '',
                         secondLastName: userData.secondLastName || loc.second_last_name || '',
                         nickname: userData.nickname || loc.nickname || '',
-                        documentTypeId: userData.documentTypeId || loc.document_type_id || 'V',
+                        documentTypeId: docTypeIdVal || 'V',
+                        documentTypeLabel: documentTypeLabel,
                         document: userData.document || loc.document_id || '',
                         birthday: userData.birthday || loc.birthday || '',
-                        genderId: userData.genderId || loc.gender_id || '',
-                        bloodTypeId: userData.bloodTypeId || loc.blood_type_id || '',
+                        genderId: genderIdVal,
+                        genderLabel: genderLabel,
+                        bloodTypeId: bloodTypeIdVal,
+                        bloodTypeLabel: bloodTypeLabel,
                         countryPhoneCode: userData.countryPhoneCode || loc.country_phone_code || '+58',
                         phoneNumber: userData.phoneNumber || loc.phone_number || '',
                         countryEmergencyPhoneCode: userData.countryEmergencyPhoneCode || loc.country_emergency_phone_code || '+58',
                         emergencyPhoneNumber: userData.emergencyPhoneNumber || loc.emergency_phone_number || '',
                         medicalCondition: userData.medicalCondition || loc.medical_condition || '',
+                        locality: loc.locality || '',
                         avatar: rawAvatar,
-                        avatarUrl: rawAvatar ? `${formatUserAvatarUrl(rawAvatar)}?v=${Date.now()}` : ''
+                        avatarUrl: rawAvatar ? `${formatUserAvatarUrl(rawAvatar)}?v=${Date.now()}` : '',
+                        statusId: userStatusId,
+                        statusKey: userStatusKey,
+                        statusLabel: userStatusLabel,
+                        roleIds: userRoleIds,
+                        roles: userRoles,
+                        primaryRoleName: userRoles.map(r => r.name).join(', ') || 'Cliente',
+                        isClientOnly: isClientOnly
                     };
                 } else if (userData.avatar && !userData.avatar.includes('googleusercontent.com')) {
                     userData.avatarUrl = `${formatUserAvatarUrl(userData.avatar)}?v=${Date.now()}` || '';
+                    userData.isClientOnly = true;
+                    userData.roleIds = [3];
+                    userData.roles = [{ id: 3, name: 'Cliente', key: 'client' }];
+                    userData.primaryRoleName = 'Cliente';
                 } else {
                     userData.avatar = '';
                     userData.avatarUrl = '';
+                    userData.isClientOnly = true;
+                    userData.roleIds = [3];
+                    userData.roles = [{ id: 3, name: 'Cliente', key: 'client' }];
+                    userData.primaryRoleName = 'Cliente';
                 }
             } catch (errLoc) {
                 console.warn('Error reading local user data in get-user-data:', errLoc);
@@ -543,7 +717,10 @@ router.get('/get-user-data', async function (req, res, next) {
                 status: status,
                 statusCode: statusCode,
                 userData: userData,
-                needsPersonalData: needsPersonalData
+                needsPersonalData: needsPersonalData,
+                isClientOnly: isClientOnly,
+                roles: userRoles,
+                roleIds: userRoleIds
             });
 
         })
@@ -744,11 +921,12 @@ router.post('/google-sign-in', async function (req, res, next) {
 
         if (userRows && userRows.length > 0) {
             const existingUser = userRows[0];
+            let currentStatus = Number(existingUser.status_id);
 
-            if (existingUser.status_id === 2) {
+            if (currentStatus === 2) {
                 return res.send({
-                    message: langData.accessCode?.warning?.userInactive || 'Su cuenta está en estado INACTIVO.',
-                    status: 'warning',
+                    message: langData.accessCode?.warning?.userInactive || 'Su cuenta está en estado <b>INACTIVO</b>.',
+                    status: 'error',
                     statusCode: 5
                 });
             }
@@ -763,7 +941,6 @@ router.post('/google-sign-in', async function (req, res, next) {
                 );
             }
 
-            let currentStatus = existingUser.status_id;
             if (currentStatus === 3) {
                 await dbConn.promise().query(
                     `UPDATE \`${geekSchema}\`.users SET status_id = 1 WHERE user_id = ?`,
@@ -780,8 +957,6 @@ router.post('/google-sign-in', async function (req, res, next) {
                 );
                 userAvatar = googlePicture;
             }
-
-            await usersModel.signIn([secureId, langId]);
 
             userData = {
                 avatar: formatUserAvatarUrl(userAvatar || googlePicture) || 'default-avatar.webp',
@@ -831,8 +1006,6 @@ router.post('/google-sign-in', async function (req, res, next) {
                 [newUserId, secureId]
             );
 
-            await usersModel.signIn([secureId, langId]);
-
             userData = {
                 avatar: googlePicture || 'default-avatar.webp',
                 documentId: '',
@@ -844,18 +1017,25 @@ router.post('/google-sign-in', async function (req, res, next) {
             };
         }
 
-        // 3. Sincronizar / registrar en gimnasio.users
+        // 3. Sincronizar / registrar en gimnasio.users (ANTES de sp_sign_in para controlar status_id y gym_user_roles)
         let hasPersonalData = false;
         try {
+            const registrationType = String(req.body?.registration || req.query?.registration || '').trim().toLowerCase();
+            const isSharedRegistration = req.body?.isSharedRegistration === true || req.query?.isSharedRegistration === 'true';
+            const targetGymId = await resolveGymIdBySlug(dbConn, gymSlug);
+
             const [gymUserRows] = await dbConn.promise().query(
-                `SELECT user_id, document_id, phone_number, first_name, last_name, birthday, blood_type_id, gender_id, avatar FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = ?) LIMIT 1`,
+                `SELECT user_id, status_id, gym_role_id, document_id, phone_number, first_name, last_name, birthday, blood_type_id, gender_id, avatar FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = ?) LIMIT 1`,
                 [secureId, email]
             );
 
             let localUserId = null;
-            if (gymUserRows && gymUserRows.length > 0) {
+            const isNewInGym = !gymUserRows || gymUserRows.length === 0;
+
+            if (!isNewInGym) {
                 localUserId = gymUserRows[0].user_id;
                 hasPersonalData = checkUserProfileCompleteness(gymUserRows[0]);
+                userData.userStatusId = Number(gymUserRows[0].status_id) || userData.userStatusId;
                 await dbConn.promise().query(
                     `UPDATE users SET 
                         geek_user_id = ?, 
@@ -867,10 +1047,32 @@ router.post('/google-sign-in', async function (req, res, next) {
                      WHERE user_id = ?`,
                     [secureId, email, firstName, lastName, userData.username, localUserId]
                 );
+
+                // Si ya existía pero entra por enlace compartido de registro, asociar si aún no está en ese gimnasio
+                if (localUserId && targetGymId && isSharedRegistration) {
+                    const roleId = registrationType === 'coach' ? 2 : 3;
+                    const [existingRole] = await dbConn.promise().query(
+                        `SELECT gym_user_role_id FROM gym_user_roles WHERE gym_id = ? AND user_id = ? LIMIT 1`,
+                        [targetGymId, localUserId]
+                    );
+                    if (!existingRole || existingRole.length === 0) {
+                        await dbConn.promise().query(
+                            `INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, ?, 3)`,
+                            [targetGymId, localUserId, roleId]
+                        );
+                    }
+                }
             } else {
+                // Usuario nuevo en el gimnasio: si viene desde dominio/:slug o enlace compartido,
+                // registrarlo en el gimnasio del slug con estatus Pendiente (status_id = 3)
+                const shouldRegisterPendingInGym = Boolean(targetGymId);
+                const roleId = shouldRegisterPendingInGym ? (registrationType === 'coach' ? 2 : 3) : null;
+                const initialStatusId = shouldRegisterPendingInGym ? 3 : 1;
+
                 const [insertGymUserRes] = await dbConn.promise().query(
                     `INSERT INTO users (
                         geek_user_id,
+                        gym_role_id,
                         first_name,
                         last_name,
                         email,
@@ -878,44 +1080,36 @@ router.post('/google-sign-in', async function (req, res, next) {
                         avatar,
                         status_id,
                         login_date
-                     ) VALUES (?, ?, ?, ?, ?, NULL, 1, NOW())`,
+                     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NOW())`,
                     [
                         secureId,
+                        roleId,
                         firstName,
                         lastName,
                         email,
-                        userData.username
+                        userData.username,
+                        initialStatusId
                     ]
                 );
                 localUserId = insertGymUserRes.insertId;
                 hasPersonalData = false;
-            }
+                userData.userStatusId = initialStatusId;
 
-            // Solo asociar a un gimnasio si viene explícitamente desde un enlace compartido de registro
-            const isSharedRegistration = req.body?.isSharedRegistration === true || req.query?.isSharedRegistration === 'true';
-            let targetGymId = null;
-            if (gymSlug && isSharedRegistration) {
-                const [targetGym] = await dbConn.promise().query(
-                    `SELECT gym_id FROM gyms WHERE slug = ? LIMIT 1`,
-                    [gymSlug]
-                );
-                if (targetGym && targetGym.length > 0) {
-                    targetGymId = targetGym[0].gym_id;
-                }
-            }
-
-            if (localUserId && targetGymId && isSharedRegistration) {
-                const [existingRole] = await dbConn.promise().query(
-                    `SELECT gym_user_role_id FROM gym_user_roles WHERE gym_id = ? AND user_id = ? LIMIT 1`,
-                    [targetGymId, localUserId]
-                );
-                if (!existingRole || existingRole.length === 0) {
-                    await dbConn.promise().query(
-                        `INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, 3, 1)`,
+                if (localUserId && targetGymId) {
+                    const [existingRole] = await dbConn.promise().query(
+                        `SELECT gym_user_role_id FROM gym_user_roles WHERE gym_id = ? AND user_id = ? LIMIT 1`,
                         [targetGymId, localUserId]
                     );
+                    if (!existingRole || existingRole.length === 0) {
+                        await dbConn.promise().query(
+                            `INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, ?, 3)`,
+                            [targetGymId, localUserId, roleId || 3]
+                        );
+                    }
                 }
             }
+
+            await usersModel.signIn([secureId, langId]);
         } catch (gymSyncErr) {
             console.error('Error sincronizando usuario de Google en gimnasio.users:', gymSyncErr);
         }
@@ -949,6 +1143,7 @@ router.post('/sign-in', async function (req, res, next) {
     const email = req.query.email;
     let langId = req.query.langId;
     let accessCode = req.query.accessCode;
+    const gymSlug = req.query.gymSlug ? String(req.query.gymSlug).trim() : '';
     let params = { accessCode: accessCode, email: email, langId: langId };
     const langData = langs(langId);
     var message = "";
@@ -963,8 +1158,6 @@ router.post('/sign-in', async function (req, res, next) {
 
             if (statusCode === 1) {
 
-                let signInParams = [rs.data.response.userId, langId];
-                let data = await usersModel.signIn(signInParams);
                 message = langData.signIn.success;
                 userData = {
                     avatar: formatUserAvatarUrl(rs.data.response.avatar) || 'default-avatar.webp',
@@ -979,15 +1172,21 @@ router.post('/sign-in', async function (req, res, next) {
                 const dbConn = require('../config/database.js');
                 let hasPersonalData = false;
                 try {
+                    const targetGymId = await resolveGymIdBySlug(dbConn, gymSlug);
                     const [localRows] = await dbConn.promise().query(
-                        'SELECT user_id, document_id, phone_number, first_name, last_name, birthday, blood_type_id, gender_id, avatar FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = ?) LIMIT 1',
+                        'SELECT user_id, status_id, document_id, phone_number, first_name, last_name, birthday, blood_type_id, gender_id, avatar FROM users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(TRIM(email)) = LOWER(TRIM(?))) LIMIT 1',
                         [userData.id, userData.email]
                     );
+                    const firstName = userData.name ? userData.name.split(' ')[0] : null;
+                    const lastName = userData.name && userData.name.includes(' ') ? userData.name.split(' ').slice(1).join(' ') : null;
+
                     if (localRows && localRows.length > 0) {
                         const localUserId = localRows[0].user_id;
                         hasPersonalData = checkUserProfileCompleteness(localRows[0]);
+                        userData.userStatusId = Number(localRows[0].status_id) || userData.userStatusId;
                         await dbConn.promise().query(
                             `UPDATE users SET
+                                geek_user_id = ?,
                                 email = COALESCE(NULLIF(email, ''), ?),
                                 username = COALESCE(NULLIF(username, ''), ?),
                                 first_name = COALESCE(NULLIF(first_name, ''), ?),
@@ -995,17 +1194,69 @@ router.post('/sign-in', async function (req, res, next) {
                                 login_date = NOW()
                              WHERE user_id = ?`,
                             [
+                                userData.id,
                                 userData.email,
                                 userData.username,
-                                userData.name ? userData.name.split(' ')[0] : null,
-                                userData.name && userData.name.includes(' ') ? userData.name.split(' ').slice(1).join(' ') : null,
+                                firstName,
+                                lastName,
                                 localUserId
+                            ]
+                        );
+                    } else if (targetGymId) {
+                        // Usuario nuevo en gimnasio ingresando desde dominio/:slug -> registrar en ese gimnasio como Pendiente
+                        const [insertGymRes] = await dbConn.promise().query(
+                            `INSERT INTO users (
+                                geek_user_id,
+                                gym_role_id,
+                                email,
+                                username,
+                                first_name,
+                                last_name,
+                                status_id,
+                                login_date
+                             ) VALUES (?, 3, LOWER(TRIM(?)), LOWER(TRIM(?)), ?, ?, 3, NOW())`,
+                            [
+                                userData.id,
+                                userData.email,
+                                userData.username,
+                                firstName,
+                                lastName
+                            ]
+                        );
+                        const newLocalUserId = insertGymRes.insertId;
+                        userData.userStatusId = 3;
+                        await dbConn.promise().query(
+                            `INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, 3, 3)`,
+                            [targetGymId, newLocalUserId]
+                        );
+                    } else {
+                        // Usuario nuevo en gimnasio ingresando desde /sign-in (sin slug de gimnasio)
+                        await dbConn.promise().query(
+                            `INSERT INTO users (
+                                geek_user_id,
+                                email,
+                                username,
+                                first_name,
+                                last_name,
+                                status_id,
+                                login_date
+                             ) VALUES (?, LOWER(TRIM(?)), LOWER(TRIM(?)), ?, ?, 1, NOW())`,
+                            [
+                                userData.id,
+                                userData.email,
+                                userData.username,
+                                firstName,
+                                lastName
                             ]
                         );
                     }
                 } catch (e) {
                     console.warn('Error checking local profile completeness in sign-in:', e);
                 }
+
+                let signInParams = [rs.data.response.userId, langId];
+                await usersModel.signIn(signInParams);
+
                 userData.needsPersonalData = !hasPersonalData;
                 userData.gyms = await getUserGyms(dbConn, userData.id, userData.email, langId);
 
@@ -1095,7 +1346,7 @@ router.post('/sign-up', async function (req, res, next) {
 
             if (rs.data.response.statusCode === 1) {
 
-                // Clone newly registered user into gimnasio.users with status_id = 3 (Pendiente) and role (client=2, coach=3)
+                // Clone newly registered user into gimnasio.users with status_id = 3 (Pendiente) and link to gym from slug if present
                 try {
                     const dbConn = require('../config/database.js');
                     const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
@@ -1108,8 +1359,8 @@ router.post('/sign-up', async function (req, res, next) {
                         [userId]
                     );
 
-                    const [gymRows] = await dbConn.promise().query('SELECT gym_id FROM gyms WHERE slug = ? LIMIT 1', [gymSlug]);
-                    const gymId = (gymRows && gymRows.length > 0) ? gymRows[0].gym_id : 1;
+                    const targetGymId = await resolveGymIdBySlug(dbConn, gymSlug);
+                    const effectiveRoleId = (registration === 'coach') ? 2 : ((targetGymId || registration === 'client') ? 3 : roleId);
 
                     const [existingGymUser] = await dbConn.promise().query(
                         'SELECT user_id FROM users WHERE geek_user_id = ? OR LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1',
@@ -1120,8 +1371,8 @@ router.post('/sign-up', async function (req, res, next) {
                     if (existingGymUser && existingGymUser.length > 0) {
                         gymUserId = existingGymUser[0].user_id;
                         await dbConn.promise().query(
-                            'UPDATE users SET geek_user_id = ?, gym_role_id = ?, status_id = 3, email = LOWER(TRIM(?)), username = LOWER(TRIM(?)), login_date = NOW() WHERE user_id = ?',
-                            [userId, roleId, email, username, gymUserId]
+                            'UPDATE users SET geek_user_id = ?, gym_role_id = COALESCE(gym_role_id, ?), status_id = 3, email = LOWER(TRIM(?)), username = LOWER(TRIM(?)), login_date = NOW() WHERE user_id = ?',
+                            [userId, effectiveRoleId, email, username, gymUserId]
                         );
                     } else {
                         const [insertGymRes] = await dbConn.promise().query(
@@ -1133,16 +1384,22 @@ router.post('/sign-up', async function (req, res, next) {
                                 email,
                                 username
                              ) VALUES (?, ?, NOW(), 3, LOWER(TRIM(?)), LOWER(TRIM(?)))`,
-                            [userId, roleId, email, username]
+                            [userId, effectiveRoleId, email, username]
                         );
                         gymUserId = insertGymRes.insertId;
                     }
 
-                    if (gymUserId && isFromSharedRegistration && gymSlug && roleId) {
-                        await dbConn.promise().query(
-                            'INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, ?, 3)',
-                            [gymId, gymUserId, roleId]
+                    if (gymUserId && targetGymId) {
+                        const [existingRole] = await dbConn.promise().query(
+                            'SELECT gym_user_role_id FROM gym_user_roles WHERE gym_id = ? AND user_id = ? LIMIT 1',
+                            [targetGymId, gymUserId]
                         );
+                        if (!existingRole || existingRole.length === 0) {
+                            await dbConn.promise().query(
+                                'INSERT INTO gym_user_roles (gym_id, user_id, role_id, status_id) VALUES (?, ?, ?, 3)',
+                                [targetGymId, gymUserId, effectiveRoleId || 3]
+                            );
+                        }
                     }
                 } catch (gymInsertErr) {
                     console.error('Error registering pending user in gimnasio.users during sign-up:', gymInsertErr);
@@ -1273,6 +1530,7 @@ router.post('/update-user-data', async function (req, res, next) {
                         }
                     }
 
+                    const idFilter = buildUserIdWhereClause(userId);
                     await dbConn.query(
                         `UPDATE users SET
                             first_name = COALESCE(?, first_name),
@@ -1291,7 +1549,7 @@ router.post('/update-user-data', async function (req, res, next) {
                             emergency_phone_number = COALESCE(?, emergency_phone_number),
                             medical_condition = COALESCE(?, medical_condition)
                             ${uploadedAvatarPath ? ', avatar = ?' : ''}
-                         WHERE geek_user_id = ? OR user_id = ?`,
+                         WHERE ${idFilter.clause}`,
                         [
                             payload.firstName, payload.middleName || null,
                             payload.lastName, payload.secondLastName || null,
@@ -1302,7 +1560,7 @@ router.post('/update-user-data', async function (req, res, next) {
                             payload.phoneNumber, payload.countryEmergencyPhoneCode,
                             payload.emergencyPhoneNumber, payload.medicalCondition || null,
                             ...(uploadedAvatarPath ? [uploadedAvatarPath] : []),
-                            userId, userId
+                            ...idFilter.params
                         ]
                     );
                 } catch (localUpdateErr) {
@@ -1354,6 +1612,7 @@ router.post('/update-user-data', async function (req, res, next) {
             console.log("Error en update-user-data remoto, ejecutando fallback local:", error.message);
             try {
                 const dbConn = require('../config/database.js').promise();
+                const idFilter = buildUserIdWhereClause(userId);
                 await dbConn.query(
                     `UPDATE users SET
                         first_name = COALESCE(?, first_name),
@@ -1371,7 +1630,7 @@ router.post('/update-user-data', async function (req, res, next) {
                         country_emergency_phone_code = COALESCE(?, country_emergency_phone_code),
                         emergency_phone_number = COALESCE(?, emergency_phone_number),
                         medical_condition = COALESCE(?, medical_condition)
-                     WHERE geek_user_id = ? OR user_id = ?`,
+                     WHERE ${idFilter.clause}`,
                     [
                         payload.firstName, payload.middleName || null,
                         payload.lastName, payload.secondLastName || null,
@@ -1381,7 +1640,7 @@ router.post('/update-user-data', async function (req, res, next) {
                         payload.bloodTypeId || null, payload.countryPhoneCode,
                         payload.phoneNumber, payload.countryEmergencyPhoneCode,
                         payload.emergencyPhoneNumber, payload.medicalCondition || null,
-                        userId, userId
+                        ...idFilter.params
                     ]
                 );
                 return res.send({
