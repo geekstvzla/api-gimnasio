@@ -1,0 +1,37 @@
+extends ../../layout
+
+block content
+    h2(style="color: #1f2937; margin-bottom: 12px;") ¡Hola#{userName ? ', ' + userName : ''}! 📋
+
+    p.message(style="font-size: 16px; color: #374151; line-height: 1.6; margin-bottom: 20px;")
+        | Te informamos que el equipo de #[strong #{gymName || 'tu gimnasio'}] ha registrado una nueva #[strong Evaluación Física y Antropométrica] en tu perfil. Ya puedes consultarla desde tu portal personal.
+
+    div(style="background-color: #f9fafb; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; margin: 22px 0;")
+        h3(style="color: #111827; font-size: 15px; margin-top: 0; margin-bottom: 14px; border-bottom: 1px solid #e5e7eb; padding-bottom: 10px;") Detalle del registro
+        table(cellpadding="0" cellspacing="0" width="100%" style="font-size: 14px; color: #4b5563; line-height: 1.9;")
+            if evaluationDateFormatted
+                tr
+                    td(width="42%" style="font-weight: 600; color: #374151;") Fecha de evaluación:
+                    td(width="58%")= evaluationDateFormatted
+            if evaluatedByName
+                tr
+                    td(style="font-weight: 600; color: #374151;") Registrada por:
+                    td= evaluatedByName
+            if trainersInChargeText
+                tr
+                    td(style="font-weight: 600; color: #374151;") Entrenador(es) a cargo:
+                    td= trainersInChargeText
+            if goalNotes
+                tr
+                    td(style="font-weight: 600; color: #374151;") Objetivo de etapa:
+                    td= goalNotes
+
+    p.message(style="font-size: 14.5px; color: #4b5563; line-height: 1.6; margin-top: 18px;")
+        | Por tu privacidad, tus indicadores calculados (IMC, porcentaje de grasa, masa magra, perímetros, pliegues, gráficas de evolución y fotos de progreso) están protegidos dentro de tu cuenta. Ingresa a la sección #[strong Ficha Física] para revisarlos o descargar tu reporte en PDF.
+
+    if portalUrl
+        div(style="text-align: center; margin: 28px 0 18px 0;")
+            a(href=portalUrl target="_blank" style=`display: inline-block; background-color: ${gymPrimaryColor || '#2563eb'}; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 8px; font-weight: 600; font-size: 15px;`) Ver mi Ficha Física en #{gymName || 'el portal'}
+
+    p.info(style="font-size: 13px; color: #6b7280; margin-top: 24px; border-top: 1px solid #f3f4f6; padding-top: 14px;")
+        | ¡Sigue avanzando hacia tus metas con #{gymName || 'nosotros'}! Si tienes preguntas sobre los resultados, consúltalo con tu entrenador.

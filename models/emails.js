@@ -9,10 +9,10 @@ const getGymInfoForEmail = async (slugOrId) => {
         let query;
         let queryParams;
         if (slugOrId) {
-            query = 'SELECT gym_id, name, slug, logo FROM gyms WHERE slug = ? OR gym_id = ? LIMIT 1;';
+            query = 'SELECT gym_id, name, slug, logo, primary_color FROM gyms WHERE slug = ? OR gym_id = ? LIMIT 1;';
             queryParams = [slugOrId, slugOrId];
         } else {
-            query = 'SELECT gym_id, name, slug, logo FROM gyms LIMIT 1;';
+            query = 'SELECT gym_id, name, slug, logo, primary_color FROM gyms LIMIT 1;';
             queryParams = [];
         }
         const [rows] = await dbConn.promise().query(query, queryParams);
@@ -23,6 +23,7 @@ const getGymInfoForEmail = async (slugOrId) => {
                 gymId: gym.gym_id,
                 gymName: gym.name,
                 gymSlug: gym.slug,
+                gymPrimaryColor: gym.primary_color || '#2563eb',
                 gymLogoPath: (logoPath && fs.existsSync(logoPath)) ? logoPath : null,
                 gymLogoFilename: gym.logo || null
             };
@@ -203,6 +204,27 @@ const subscriptionReminder = async (params) => {
     return mailRs;
 };
 
+const newPhysicalEvaluation = async (params) => {
+    let locale = translation(params.langId || 1);
+    let gymName = params.gymName || 'Gimnasio';
+    params.from = `"${gymName}" <contacto@sumandokilometros.com.ve>`;
+    params.lang = locale;
+    params.locals = {
+        userName: params.userName || '',
+        gymName: gymName,
+        gymPrimaryColor: params.gymPrimaryColor || '#2563eb',
+        evaluationDateFormatted: params.evaluationDateFormatted || '',
+        evaluatedByName: params.evaluatedByName || '',
+        trainersInChargeText: params.trainersInChargeText || '',
+        goalNotes: params.goalNotes || '',
+        portalUrl: params.portalUrl || ''
+    };
+    params.template = 'newPhysicalEvaluation/' + locale;
+
+    let mailRs = await sendEmailTemplate(params);
+    return mailRs;
+};
+
 const sendEmailTemplate = (params) => {
 
     return new Promise(async function (resolve, reject) {
@@ -219,6 +241,9 @@ const sendEmailTemplate = (params) => {
         params.gymName = gymName;
         if (!params.locals) params.locals = {};
         params.locals.gymName = gymName;
+        if (gymInfo && gymInfo.gymPrimaryColor && !params.locals.gymPrimaryColor) {
+            params.locals.gymPrimaryColor = gymInfo.gymPrimaryColor;
+        }
 
         // Asegurar que el logo del encabezado esté siempre adjunto
         let attachments = [];
@@ -308,6 +333,12 @@ const sendEmailTemplate = (params) => {
 
 const translation = (lang) => {
 
+    if (typeof lang === 'string') {
+        const lower = lang.trim().toLowerCase();
+        if (lower === 'en' || lower === 'eng') return 'en';
+        if (lower === 'es' || lower === 'esp') return 'es';
+    }
+
     lang = parseInt(lang)
     var text = {}
 
@@ -339,5 +370,6 @@ module.exports = {
     getGymInfoForEmail,
     birthdayClient,
     birthdayAdminReport,
-    subscriptionReminder
+    subscriptionReminder,
+    newPhysicalEvaluation
 }

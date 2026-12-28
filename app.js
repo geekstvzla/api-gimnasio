@@ -23,6 +23,9 @@ app.use('/gym', gymRouter);
 const usersRouter = require('./routes/users');
 app.use('/users', usersRouter);
 
+const evaluationsRouter = require('./routes/evaluations');
+app.use('/evaluations', evaluationsRouter);
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/', (req, res) => {
